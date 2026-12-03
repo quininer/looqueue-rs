@@ -19,14 +19,18 @@ memory reclamation mechanism but comes with its own memory reclamation strategy,
 that is lock-free, deterministic (rather than lazy/deferred) like reference counting
 and has very little performance impact.
 It does come with a limitation, however, in that there is a limit on how many
-producers and consumers can safely interact with the same queue.
+producers and consumers can safely interact with the same queue: both index
+values are stored within the unused bits of a node pointer, so their width, in
+conjunction with the number of slots per node, bounds the number of operations
+which may reference the same node at any one time (§5.2 in [1]).
 These limits are enforced by the implementation and they are encoded in the
 two constants [`MAX_PRODUCERS`] and [`MAX_CONSUMERS`].
 When the number of live producer/consumer handles would exceed these safe limits,
 further attempts to [`clone`](Clone::clone) handles will panic!
 
-In the current implementation, there can be **961** producer and **480** consumer
-handles.
+In the current default configuration on a 64-bit target, there can be **479** producer and **239**
+consumer handles. Where an index does not share an atomic word with a node pointer, the very same
+bounds are far larger; the two constants always state the exact numbers of what is being compiled.
 
 [1]: https://ieeexplore.ieee.org/document/9490347
 

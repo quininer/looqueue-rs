@@ -42,7 +42,30 @@ jobs:
           rustup component add miri
           cargo miri setup
       - name: miri
-        run: cargo miri test
+        run: MIRIFLAGS=-Zmiri-strict-provenance cargo miri test
+  # where a node pointer is narrower than the index which accompanies it, the two are stored within
+  # a double-width atomic instead, which is a representation all its own. note that this runs without
+  # `-Zmiri-strict-provenance`: an address cannot keep its provenance across an integer, so this
+  # representation relies on the exposed-provenance model, which strict provenance excludes.
+  miri-32:
+    name: cargo miri test (32 bit)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v2
+      - uses: actions-rs/toolchain@v1
+        with:
+          toolchain: nightly
+          override: true
+      - name: install miri
+        run: |
+          rustup component add miri rust-src
+          cargo miri setup
+      - name: miri
+        run: |
+          cargo miri test --target i586-unknown-linux-gnu -Zbuild-std=std
   loom:
     name: model check
     runs-on: ubuntu-latest

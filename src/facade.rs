@@ -35,6 +35,12 @@ pub(crate) use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering};
 #[cfg(loom)]
 pub(crate) use loom::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
+// where a pointer is too narrow to also carry an index, a double-width atomic stores the two
+#[cfg(all(not(loom), not(target_pointer_width = "64")))]
+pub(crate) use core::sync::atomic::AtomicU64;
+#[cfg(all(loom, not(target_pointer_width = "64")))]
+pub(crate) use loom::sync::atomic::AtomicU64;
+
 use slot::Slot;
 use tagged::{AtomicTagPtr, TagPtr};
 
@@ -62,12 +68,17 @@ pub const MAX_PRODUCERS: usize = DEFAULT_SIZE.properties().max_producers();
 /// [`mpmpc`](crate::mpmc) queue.
 pub const MAX_CONSUMERS: usize = DEFAULT_SIZE.properties().max_consumers();
 
-/// The number of tag bits required to represent the index tag.
-const TAG_BITS: usize = DEFAULT_SIZE.properties().tag_bits;
+/// The number of bits available to represent an index.
+const INDEX_BITS: usize = DEFAULT_SIZE.properties().index_bits();
 /// The number of elements (slots) in each node.
 const NODE_SIZE: usize = DEFAULT_SIZE.size();
-/// The memory alignment required for each node to have sufficient `TAG_BITS` in each node pointer.
+/// The memory alignment required for each node, so that a node pointer leaves the index bits free.
+#[cfg(target_pointer_width = "64")]
 const NODE_ALIGN: usize = DEFAULT_SIZE.properties().alignment();
+/// Where an index has a half of a double-width atomic word for itself, a node pointer keeps every
+/// one of its bits and no alignment beyond the natural one is required.
+#[cfg(not(target_pointer_width = "64"))]
+const NODE_ALIGN: usize = 1;
 
 #[allow(unused)]
 #[repr(usize)]
@@ -101,23 +112,82 @@ impl NodeSize {
 }
 
 struct NodeProperties {
+    /// The number of bits a node pointer would leave free for an index, were the two sharing one
+    /// atomic word (see the `tagged` module).
     tag_bits: usize,
     size: usize,
 }
 
 impl NodeProperties {
+    /// The alignment a node must have, so that its pointer leaves the index bits free.
+    #[cfg(target_pointer_width = "64")]
     const fn alignment(&self) -> usize {
         0x1 << self.tag_bits
     }
 
+    // The following two limits are those of Lemma 5.2.1 and Lemma 5.2.2 in [1]: since an index is
+    // only ever incremented by an operation, at most `P + N` (respectively `2 * C + N`) distinct
+    // values can be observed for the enqueue (dequeue) index, where `P`/`C` is the number of
+    // concurrent producers/consumers and `N` the number of slots. An overflow of the index is thus
+    // impossible for
+    //
+    //     P <= 2^B - N - 1    and    C <= (2^B - N - 1) / 2
+    //
+    // where `B` is the number of index bits. The maxima below are exactly those bounds, and they are
+    // verified for every node size by the assertion at the end of this module.
     const fn max_producers(&self) -> usize {
-        (1 << self.tag_bits) - self.size + 1
+        // the bounds are computed within a wider type, since the index bits may span all of `usize`
+        ((0x1_u64 << self.index_bits()) - self.size as u64 - 1) as usize
     }
 
     const fn max_consumers(&self) -> usize {
-        ((1 << self.tag_bits) - self.size).div_ceil(2)
+        ((0x1_u64 << self.index_bits()) - self.size as u64 - 1) as usize / 2
+    }
+
+    /// The number of bits which are available to an index: those a node pointer leaves free where an
+    /// index shares the atomic word with it, and those of the half of a double-width word it has for
+    /// itself otherwise (see the `tagged` module).
+    const fn index_bits(&self) -> usize {
+        if cfg!(target_pointer_width = "64") {
+            self.tag_bits
+        } else {
+            usize::BITS as usize
+        }
     }
 }
+
+// Verify that no index value observable by an operation can overflow out of the index bits, i.e.
+// that the maxima of `max_producers` and `max_consumers` really do imply the safety property proven
+// in section 5.2 of [1]. This is a property of the constants alone, hence it is checked at compile
+// time rather than by a test, which could only ever exhibit one particular scheduling. The check
+// covers every node size; the first one to violate it is reported by the compiler as failing to
+// evaluate this block.
+const _: () = {
+    let sizes = [
+        #[cfg(loom)]
+        NodeSize::Mini,
+        NodeSize::Tiny,
+        NodeSize::Small,
+        NodeSize::Medium,
+        NodeSize::Large,
+    ];
+
+    let mut i = 0;
+    while i < sizes.len() {
+        let props = sizes[i].properties();
+
+        assert!(
+            props.max_producers() as u64 + (props.size as u64) < 0x1_u64 << props.index_bits(),
+            "the enqueue index could overflow out of the index bits"
+        );
+        assert!(
+            2 * props.max_consumers() as u64 + (props.size as u64) < 0x1_u64 << props.index_bits(),
+            "the dequeue index could overflow out of the index bits"
+        );
+
+        i += 1;
+    }
+};
 
 /// An array-node which forms the building block for the linked-list based queues.
 // TODO: Node<T, const S: NodeSize = NodeSize::Small>
@@ -628,3 +698,40 @@ unsafe fn try_advance_tail<T>(
 struct NotInserted;
 /// A type indicating that a advance-head operation has failed due to there not being a next node.
 struct NoNextNode;
+
+// the documentation quotes the limits of the default configuration on a 64-bit target, which neither
+// model checking (a different node size) nor a narrower target (different index bits) reproduces
+#[cfg(all(test, not(loom), target_pointer_width = "64"))]
+mod tests {
+    use super::{MAX_CONSUMERS, MAX_PRODUCERS};
+
+    /// The crate documentation quotes both limits, which are derived from the configured node size,
+    /// so it must not fall out of sync with them.
+    #[test]
+    fn docs_state_the_correct_limits() {
+        // the documented sentence reads: "there can be **P** producer and **C** consumer handles"
+        let docs = include_str!("../CRATE_DOCS.md");
+        let documented = docs
+            .split("there can be **")
+            .nth(1)
+            .expect("the crate documentation must state both limits")
+            .split('.')
+            .next()
+            .unwrap();
+        let mut numbers = documented
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|digits| !digits.is_empty())
+            .filter_map(|digits| digits.parse::<usize>().ok());
+
+        assert_eq!(
+            numbers.next(),
+            Some(MAX_PRODUCERS),
+            "the documented number of producers differs from MAX_PRODUCERS"
+        );
+        assert_eq!(
+            numbers.next(),
+            Some(MAX_CONSUMERS),
+            "the documented number of consumers differs from MAX_CONSUMERS"
+        );
+    }
+}
