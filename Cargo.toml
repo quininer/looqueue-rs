@@ -8,13 +8,10 @@ readme = "README.md"
 repository = "https://github.com/oliver-giersch/looqueue-rs.git"
 keywords = ["fifo", "queue", "concurrency", "mpmc", "mpsc"]
 edition = "2018"
-rust = "1.57"
+rust-version = "1.91"
 
 [dependencies]
 cfg-if = "1.0.0"
-
-[target.'cfg(target_pointer_width = "64")'.dependencies]
-tagptr = "0.2.0"
 
 [dev-dependencies]
 criterion = "0.3.5"

@@ -8,7 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  FIXED_NIGHTLY: nightly-2021-09-24
 
 jobs:
   test:
@@ -36,7 +35,7 @@ jobs:
       - uses: actions/checkout@v2
       - uses: actions-rs/toolchain@v1
         with:
-          toolchain: ${{ env.FIXED_NIGHTLY }}
+          toolchain: nightly
           override: true
       - name: install miri
         run: |

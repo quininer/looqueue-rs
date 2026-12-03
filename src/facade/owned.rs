@@ -181,8 +181,9 @@ impl<T> Drop for OwnedQueue<T> {
                     // over dropping each slot iteratively, because the compiler can automatically
                     // prevent memory leaks in case the `drop` function for some slot panics (the
                     // first panic is caught, any further panics abort the program)
+                    let slots = &mut (*curr).slots;
                     let slice: *mut [DropSlot<T>] =
-                        &mut (*curr).slots[idx..hi_idx] as *mut [Slot<T>] as *mut _;
+                        &mut slots[idx..hi_idx] as *mut [Slot<T>] as *mut _;
                     ptr::drop_in_place(slice);
                 }
             }

@@ -331,7 +331,7 @@ impl<T> RawQueue<T> {
         // the cache-coherence protocol, in effect the cache line ping-pongs from one CPUs ownership
         // to another's)
         let tail_cached = self.tail_cached.load(Ordering::Acquire);
-        let head: Cursor<_> = self.head.0.fetch_add(0, Ordering::Relaxed).decompose().into();
+        let head: Cursor<_> = self.head.fetch_add(0, Ordering::Relaxed).decompose().into();
 
         // if the cached tail points to a different node, head and tail CAN NOT point to the same
         // node, even if the cached tail is lagging behind and the queue must be non-empty
@@ -342,7 +342,7 @@ impl<T> RawQueue<T> {
         // head and tail (potentially) point to the same node, so we need to compare their
         // indices, which is undesirable because it requires loading the potentially highly
         // contended tail pointer as well
-        let tail: Cursor<_> = self.tail.0.load(Ordering::Relaxed).decompose().into();
+        let tail: Cursor<_> = self.tail.load(Ordering::Relaxed).decompose().into();
         // check if the cached tail is lagging behind and help updating it, if it is
         if tail.ptr != tail_cached {
             // the result of the CAS can be ignored; in either case the cached tail was updated
@@ -371,7 +371,7 @@ impl<T> RawQueue<T> {
         let elem = ManuallyDrop::new(elem);
         loop {
             // atomically increment the current tail's associated index
-            let (tail, idx) = self.tail.0.fetch_add(1, Ordering::Acquire).decompose();
+            let (tail, idx) = self.tail.fetch_add(1, Ordering::Acquire).decompose();
             if idx < NODE_SIZE {
                 // a valid index into the node's slot array was exclusively reserved by this thread,
                 // so we tentatively write `elem` into the reserved slot and assess the success of
@@ -412,7 +412,7 @@ impl<T> RawQueue<T> {
                 return None;
             }
 
-            let current = self.head.0.fetch_add(1, Ordering::AcqRel);
+            let current = self.head.fetch_add(1, Ordering::AcqRel);
             let (head, idx) = current.decompose();
 
             if idx < NODE_SIZE {
@@ -476,7 +476,7 @@ impl<T> RawQueue<T> {
         }
 
         // read tail again to ensure that `None` is never returned after a linearized push
-        if head == self.tail.0.load(Ordering::Acquire).decompose_ptr() {
+        if head == self.tail.load(Ordering::Acquire).decompose_ptr() {
             Node::count_pop_and_try_reclaim(head, None);
             return Err(NoNextNode);
         }
@@ -520,9 +520,9 @@ impl<T> RawQueue<T> {
     }
 
     fn cursors_unsync(&self) -> (Cursor<T>, Cursor<T>) {
-        let (ptr, idx) = self.head.0.load(Ordering::Relaxed).decompose();
+        let (ptr, idx) = self.head.load(Ordering::Relaxed).decompose();
         let head = Cursor { ptr, idx };
-        let (ptr, idx) = self.tail.0.load(Ordering::Relaxed).decompose();
+        let (ptr, idx) = self.tail.load(Ordering::Relaxed).decompose();
         let tail = Cursor { ptr, idx };
 
         (head, tail)
@@ -572,7 +572,7 @@ mod tests {
         // sanity/internal consistency check
         unsafe {
             let raw = &rx.ptr.as_ref().raw;
-            let idx = raw.head.0.load(std::sync::atomic::Ordering::Relaxed).decompose_tag();
+            let idx = raw.head.load(std::sync::atomic::Ordering::Relaxed).decompose_tag();
             assert_eq!(idx, 6)
         }
         assert_eq!(res, &[4, 5, 6]);

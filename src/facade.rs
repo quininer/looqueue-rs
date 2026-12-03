@@ -5,6 +5,7 @@ pub(super) mod owned;
 pub(super) mod refcount;
 
 mod slot;
+mod tagged;
 
 use alloc::alloc::Layout;
 use core::{
@@ -15,6 +16,7 @@ use core::{
 };
 
 use slot::Slot;
+use tagged::{AtomicTagPtr, TagPtr};
 
 macro_rules! rel_rlx {
     () => {
@@ -39,17 +41,6 @@ const TAG_BITS: usize = DEFAULT_SIZE.properties().tag_bits;
 const NODE_SIZE: usize = DEFAULT_SIZE.size();
 /// The memory alignment required for each node to have sufficient `TAG_BITS` in each node pointer.
 const NODE_ALIGN: usize = DEFAULT_SIZE.properties().alignment();
-
-#[repr(align(128))]
-struct AtomicTagPtr<T>(tagptr::AtomicTagPtr<T, TAG_BITS>);
-
-impl<T> AtomicTagPtr<T> {
-    fn new(ptr: TagPtr<T>) -> Self {
-        Self(tagptr::AtomicTagPtr::new(ptr))
-    }
-}
-
-type TagPtr<T> = tagptr::TagPtr<T, TAG_BITS>;
 
 #[allow(unused)]
 #[repr(usize)]
@@ -243,7 +234,9 @@ impl<T> Node<T> {
     // FIXME: RECLAIM should default to `true` (requires const generic default parameters)
     unsafe fn check_slots_and_try_reclaim<const RECLAIM: bool>(node: *mut Self, start_idx: usize) {
         // iterate all slots from `start_idx` on and check if they have been consumed
-        for slot in &(*node).slots[start_idx..] {
+        // SAFETY: the shared reference to the node's slots is valid, since `node` is live
+        let slots = unsafe { &(*node).slots };
+        for slot in slots[start_idx..].iter() {
             if !slot.is_consumed() && !slot.set_continue_bit() {
                 return;
             }
@@ -464,7 +457,7 @@ fn cas_atomic_tag_ptr_loop<T>(
     old: *mut Node<T>,
 ) -> Option<u32> {
     // loop & try to CAS the ptr until the CAS succeeds
-    while let Err(actual) = ptr.0.compare_exchange(current, new, rel_rlx!()) {
+    while let Err(actual) = ptr.compare_exchange(current, new, rel_rlx!()) {
         // the CAS failed due to a competing CAS or FAA from another thread, but the loaded value
         // shows, that the pointer itself has been changed (instead of only the tag), so another
         // thread must have been successfull in exchanging the pointer
@@ -487,7 +480,7 @@ unsafe fn try_advance_tail<T>(
     tail: *mut Node<T>,
 ) -> Result<(), NotInserted> {
     // read an up-to-date snapshot of the tail pointer
-    let current = ptr.0.load(Ordering::Relaxed);
+    let current = ptr.load(Ordering::Relaxed);
     // check, if the tail as already been updated by another thread
     if tail != current.decompose_ptr() {
         Node::count_push_and_try_reclaim(tail, None);

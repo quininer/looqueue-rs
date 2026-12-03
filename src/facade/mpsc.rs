@@ -334,7 +334,7 @@ impl<T> RawQueue<T> {
         // head and tail (potentially) point to the same node, so we need to compare their
         // indices, which is undesirable because it requires loading the potentially highly
         // contended tail pointer
-        let tail: Cursor<_> = self.tail.0.load(Ordering::Relaxed).decompose().into();
+        let tail: Cursor<_> = self.tail.load(Ordering::Relaxed).decompose().into();
         // check if the cached tail is lagging behind and help updating it, if it is
         if tail.ptr != tail_cached {
             // the result of the CAS can be ignored; in either case the cached tail was updated
@@ -364,7 +364,7 @@ impl<T> RawQueue<T> {
         let elem = ManuallyDrop::new(elem);
         loop {
             // increment the current tail's associated index
-            let (tail, idx) = self.tail.0.fetch_add(1, Ordering::Acquire).decompose();
+            let (tail, idx) = self.tail.fetch_add(1, Ordering::Acquire).decompose();
             if idx < NODE_SIZE {
                 // a valid index into the node's slot array was exclusively reserved by this thread,
                 // so we tentatively write `elem` into the reserved slot and assess the success of
@@ -444,7 +444,7 @@ impl<T> RawQueue<T> {
 
         // read tail again to ensure that `None` is never returned after a linearized push
         // (the head node must only be reclaimed after it has been advanced)
-        if head == self.tail.0.load(Ordering::Acquire).decompose_ptr() {
+        if head == self.tail.load(Ordering::Acquire).decompose_ptr() {
             return Err(NoNextNode);
         }
 
@@ -484,7 +484,7 @@ impl<T> RawQueue<T> {
 
     fn cursors_unsync(&self) -> (Cursor<T>, Cursor<T>) {
         let head = self.head.get();
-        let (ptr, idx) = self.tail.0.load(Ordering::Relaxed).decompose();
+        let (ptr, idx) = self.tail.load(Ordering::Relaxed).decompose();
         let tail = Cursor { ptr, idx };
 
         (head, tail)
