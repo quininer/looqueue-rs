@@ -2,8 +2,9 @@ use core::{
     cell::UnsafeCell,
     mem::{ManuallyDrop, MaybeUninit},
     ptr,
-    sync::atomic::{AtomicU8, Ordering},
 };
+
+use crate::facade::{AtomicU8, Ordering};
 
 /// A slot containing an element.
 pub(crate) struct Slot<T> {
@@ -29,15 +30,28 @@ const NO_PRODUCER_YET: u8 = 0b1000;
 /// The bit mask indicating a slot has been successfully consumed.
 const CONSUMED: u8 = PRODUCER | CONSUMED_OR_INVALIDATED;
 
+/// The number of times a consuming operation waits for the corresponding producing operation to
+/// complete before abandoning the slot. Model checking with `loom` explores one additional state per
+/// iteration, hence the wait is reduced to a single step there, which also increases the likelihood
+/// of a slot actually being abandoned.
+#[cfg(not(loom))]
+const CONSUME_WAIT_STEPS: usize = 16;
+#[cfg(loom)]
+const CONSUME_WAIT_STEPS: usize = 1;
+
 impl<T> Slot<T> {
-    /// Creates a new uninitialized slot.
-    pub(crate) const fn new() -> Self {
-        Self { inner: UnsafeCell::new(MaybeUninit::uninit()), state: AtomicU8::new(UNINIT) }
+    ctor! {
+        /// Creates a new uninitialized slot.
+        pub(crate) fn new() -> Self {
+            Self { inner: UnsafeCell::new(MaybeUninit::uninit()), state: AtomicU8::new(UNINIT) }
+        }
     }
 
-    /// Creates a new slot initialized with `elem`.
-    pub(crate) const fn with(elem: T) -> Self {
-        Self { inner: UnsafeCell::new(MaybeUninit::new(elem)), state: AtomicU8::new(PRODUCER) }
+    ctor! {
+        /// Creates a new slot initialized with `elem`.
+        pub(crate) fn with(elem: T) -> Self {
+            Self { inner: UnsafeCell::new(MaybeUninit::new(elem)), state: AtomicU8::new(PRODUCER) }
+        }
     }
 
     /// Creates a new slot tentatively initialized with `elem`.
@@ -87,7 +101,7 @@ impl<T> Slot<T> {
 
         // loop a bounded number of steps in order to allow the corresponding producer to complete
         // its corresponding call to `write_tentative`
-        for _ in 0..16 {
+        for _ in 0..CONSUME_WAIT_STEPS {
             // (slot:x) this acquire load syncs-with the release FAA (slot:y)
             if self.state.load(Ordering::Acquire) & PRODUCER == PRODUCER {
                 // SAFETY: Since the PRODUCER bit is already set, the slot can be safely read (no

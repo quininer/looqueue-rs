@@ -5,15 +5,14 @@ use core::{
     fmt, iter,
     mem::{self, ManuallyDrop},
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, Ordering},
 };
 
 use crate::facade::{
     owned::OwnedQueue,
     refcount::{DropResult, RefCounts},
     slot::{ConsumeResult, WriteResult},
-    AtomicTagPtr, Cursor, NoNextNode, Node, NotInserted, TagPtr, MAX_CONSUMERS, MAX_PRODUCERS,
-    NODE_SIZE,
+    AtomicPtr, AtomicTagPtr, Cursor, NoNextNode, Node, NotInserted, Ordering, TagPtr,
+    MAX_CONSUMERS, MAX_PRODUCERS, NODE_SIZE,
 };
 
 /// Creates a new concurrent multi-producer, multi-consumer (MPMC) queue and returns (cloneable)
@@ -357,7 +356,12 @@ impl<T> RawQueue<T> {
             return false;
         }
 
-        // check, if the tail index is ahead of the head index
+        // check, if the tail index is ahead of the head index: the tail cannot have advanced beyond
+        // this node, since it was just determined to be equal to the head node. a head index which
+        // reached the end of the node is deliberately not treated as empty, even though the paper's
+        // `empty` predicate does consider that case: this method gates an early return, whereas the
+        // paper's predicate only causes a retry, and it is precisely such an index that has to be
+        // advanced to the next node by a subsequent dequeue operation.
         tail.idx <= head.idx
     }
 
@@ -537,7 +541,8 @@ impl<T> Drop for RawQueue<T> {
     }
 }
 
-#[cfg(test)]
+// a stress test with real threads requires real atomics (`not(loom)`), unlike the models
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::vec::Vec;
 
@@ -572,7 +577,7 @@ mod tests {
         // sanity/internal consistency check
         unsafe {
             let raw = &rx.ptr.as_ref().raw;
-            let idx = raw.head.load(std::sync::atomic::Ordering::Relaxed).decompose_tag();
+            let idx = raw.head.load(crate::facade::Ordering::Relaxed).decompose_tag();
             assert_eq!(idx, 6)
         }
         assert_eq!(res, &[4, 5, 6]);

@@ -1,9 +1,8 @@
 //! Marked pointers, which use the otherwise unused lower bits of a node pointer to store an
 //! additional tag value (the index of a slot within the node or a counter of operations).
 
-use core::sync::atomic::{AtomicPtr, Ordering};
-
-use super::TAG_BITS;
+// the atomics come from the crate's own re-exports, which are `loom`'s when model checking
+use super::{AtomicPtr, Ordering, TAG_BITS};
 
 /// A bitmask covering the bits reserved for the tag value.
 const TAG_MASK: usize = (1 << TAG_BITS) - 1;
@@ -140,7 +139,24 @@ impl<T> AtomicTagPtr<T> {
     pub fn fetch_add(&self, value: usize, order: Ordering) -> TagPtr<T> {
         debug_assert!(value <= TAG_MASK, "the value would overflow into the pointer bits");
 
+        TagPtr { inner: self.bump(value, order) }
+    }
+
+    /// Adds `value` to the address of the stored pointer, leaving its provenance untouched.
+    #[cfg(not(loom))]
+    fn bump(&self, value: usize, order: Ordering) -> *mut T {
         // SAFETY: only the tag bits, i.e. the address, are affected by the addition
-        TagPtr { inner: self.raw.fetch_byte_add(value, order) }
+        self.raw.fetch_byte_add(value, order)
+    }
+
+    /// Adds `value` to the address of the stored pointer, leaving its provenance untouched.
+    ///
+    /// `loom` provides no `fetch_byte_add`, so the very same unconditional read-modify-write on the
+    /// address is expressed as an atomic update. Since `loom` implements an update as a loop of
+    /// compare-and-swap operations, model checking explores a superset of the interleavings which a
+    /// single hardware increment could give rise to.
+    #[cfg(loom)]
+    fn bump(&self, value: usize, order: Ordering) -> *mut T {
+        self.raw.update(order, order, |ptr| ptr.wrapping_byte_add(value))
     }
 }

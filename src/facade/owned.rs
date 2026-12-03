@@ -1,12 +1,11 @@
 use core::{
     fmt, iter, mem,
     ptr::{self, NonNull},
-    sync::atomic::Ordering,
 };
 
 use crate::facade::{
     slot::{DropSlot, Slot},
-    Cursor, Node, NODE_SIZE,
+    Cursor, Node, Ordering, NODE_SIZE,
 };
 
 /// An owned, non-thread-safe FIFO queue that can be trivially transformed into or created from
@@ -94,7 +93,7 @@ impl<T> OwnedQueue<T> {
             // accesses are possible
             unsafe {
                 // set the node's next pointer
-                *(*ptr).next.get_mut() = new;
+                (*ptr).set_next_unsync(new);
                 // set the TAIL_ADVANCED bit to allow this node to be reclaimed
                 // when it becomes drained later on
                 (*ptr).control.mark_tail_advanced();
@@ -191,7 +190,7 @@ impl<T> Drop for OwnedQueue<T> {
             // SAFETY: This is safe because the current node's next pointer is read before the node
             // itself is de-allocated
             unsafe {
-                self.head = Cursor { ptr: *(*curr).next.get_mut(), idx: 0 };
+                self.head = Cursor { ptr: (*curr).next_unsync(), idx: 0 };
                 Node::dealloc(curr);
             }
         }
@@ -356,7 +355,8 @@ impl<T> Span<'_, T> {
     }
 }
 
-#[cfg(test)]
+// a stress test with real threads requires real atomics (`not(loom)`), unlike the models
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::{cell::Cell, iter::FromIterator};
 

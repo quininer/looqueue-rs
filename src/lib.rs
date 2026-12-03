@@ -11,10 +11,10 @@ extern crate alloc;
 extern crate std;
 
 // since 64 bit CPU arch is required, nothing is exported on other architectures
-cfg_if::cfg_if! {
-    if #[cfg(target_pointer_width = "64")] {
-        mod facade;
+#[cfg(target_pointer_width = "64")]
+mod facade;
 
-        pub use facade::{mpsc, mpmc, owned::OwnedQueue, refcount::DropResult, MAX_CONSUMERS, MAX_PRODUCERS};
-    }
-}
+#[cfg(target_pointer_width = "64")]
+pub use facade::{
+    mpmc, mpsc, owned::OwnedQueue, refcount::DropResult, MAX_CONSUMERS, MAX_PRODUCERS,
+};

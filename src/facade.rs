@@ -1,19 +1,39 @@
+/// Defines a constructor function, `const` unless model checking: unlike the atomics of `core`,
+/// those of `loom` cannot be constructed within a `const` context, so the constructors of nodes,
+/// slots and control blocks can only be `const` in an actual build. Their bodies are written once
+/// and emitted for either configuration.
+macro_rules! ctor {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident $($tail:tt)*) => {
+        $(#[$attr])*
+        #[cfg(not(loom))]
+        $vis const fn $name $($tail)*
+
+        $(#[$attr])*
+        #[cfg(loom)]
+        $vis fn $name $($tail)*
+    };
+}
+
 pub mod mpmc;
 pub mod mpsc;
 
 pub(super) mod owned;
 pub(super) mod refcount;
 
+#[cfg(all(test, loom))]
+mod model;
 mod slot;
 mod tagged;
 
 use alloc::alloc::Layout;
-use core::{
-    fmt,
-    mem::ManuallyDrop,
-    ptr,
-    sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering},
-};
+use core::{fmt, mem::ManuallyDrop, ptr};
+
+// Every atomic is taken from `loom` when model checking (i.e. when compiling with `--cfg loom`), so
+// that the model checker observes each and every access, and from `core` otherwise.
+#[cfg(not(loom))]
+pub(crate) use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering};
+#[cfg(loom)]
+pub(crate) use loom::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use slot::Slot;
 use tagged::{AtomicTagPtr, TagPtr};
@@ -26,7 +46,14 @@ macro_rules! rel_rlx {
 
 // TODO: currently, this is a static setting; ideally queues should be const-generic
 // over a compile time `NodeSize` parameter
+//
+// Model checking explores the state space of the algorithm rather than of one particular
+// configuration, so the smallest node size is used, which also bounds the number of concurrent
+// producers and consumers that a model has to consider.
+#[cfg(not(loom))]
 const DEFAULT_SIZE: NodeSize = NodeSize::Tiny;
+#[cfg(loom)]
+const DEFAULT_SIZE: NodeSize = NodeSize::Mini;
 
 /// The maximum number of producer handles that may exist at the same time for a single
 /// [`mpsc`](crate::mpsc) or [`mpmpc`](crate::mpmc) queue.
@@ -46,6 +73,9 @@ const NODE_ALIGN: usize = DEFAULT_SIZE.properties().alignment();
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeSize {
+    /// An artificially small node, only used to keep the state space of model checking tractable.
+    #[cfg(loom)]
+    Mini = 4,
     Tiny = 32,
     Small = 64,
     Medium = 128,
@@ -56,6 +86,8 @@ impl NodeSize {
     const fn properties(self) -> NodeProperties {
         let (tag_bits, size) = (12, self as usize);
         match self {
+            #[cfg(loom)]
+            Self::Mini => NodeProperties { tag_bits: 4, size },
             Self::Tiny => NodeProperties { tag_bits: 9, size },
             Self::Small => NodeProperties { tag_bits, size },
             Self::Medium => NodeProperties { tag_bits, size },
@@ -133,25 +165,52 @@ impl<T> Node<T> {
     const MASK: u32 = 0xFFFF;
 
     // FIXME: use inline-const once stable
-    // a `const` item is inlined at each use, so no two slots ever share the atomics this creates
+    // a `const` item is inlined at each use, so no two slots ever share the atomics this creates,
+    // which is all the repetition in `new_slots` requires
     #[allow(clippy::declare_interior_mutable_const)]
+    #[cfg(not(loom))]
     const SLOT: Slot<T> = Slot::new();
 
-    /// Creates a new node of uninitialized slots.
-    const fn new() -> Self {
-        Self {
-            slots: [Self::SLOT; NODE_SIZE],
-            control: ControlBlock::new(),
-            next: AtomicPtr::new(ptr::null_mut()),
+    // Returns an array of new, uninitialized slots.
+    ctor! {
+        fn new_slots() -> [Slot<T>; NODE_SIZE] {
+            // `loom`'s atomics cannot be constructed within a `const` context, which leaves no
+            // constant value to replicate an array of them from
+            #[cfg(not(loom))]
+            {
+                [Self::SLOT; NODE_SIZE]
+            }
+
+            #[cfg(loom)]
+            {
+                core::array::from_fn(|_| Slot::new())
+            }
         }
     }
 
-    /// Creates a node with `elem` in the first slot and all remaining slots uninitialized.
-    const fn with_first(elem: T) -> Self {
-        let mut slots = [Self::SLOT; NODE_SIZE];
-        slots[0] = Slot::with(elem);
+    ctor! {
+        /// Creates a new node of uninitialized slots.
+        fn new() -> Self {
+            Self {
+                slots: Self::new_slots(),
+                control: ControlBlock::new(),
+                next: AtomicPtr::new(ptr::null_mut()),
+            }
+        }
+    }
 
-        Self { slots, control: ControlBlock::new(), next: AtomicPtr::new(ptr::null_mut()) }
+    ctor! {
+        /// Creates a node with `elem` in the first slot and all remaining slots uninitialized.
+        fn with_first(elem: T) -> Self {
+            let mut slots = Self::new_slots();
+            slots[0] = Slot::with(elem);
+
+            Self {
+                slots,
+                control: ControlBlock::new(),
+                next: AtomicPtr::new(ptr::null_mut()),
+            }
+        }
     }
 
     /// Creates a node with `elem` *tentatively* in the first slot and all remaining slots
@@ -162,7 +221,7 @@ impl<T> Node<T> {
     /// The caller must subsequently either decide to either finalize the write and discard
     /// (w/o dropping) `elem` or to discard the returned node.
     unsafe fn with_tentative_first(elem: &ManuallyDrop<T>) -> Self {
-        let mut slots = [Self::SLOT; NODE_SIZE];
+        let mut slots = Self::new_slots();
         slots[0] = unsafe { Slot::with_tentative(elem) };
 
         Self { slots, control: ControlBlock::new(), next: AtomicPtr::new(ptr::null_mut()) }
@@ -211,6 +270,34 @@ impl<T> Node<T> {
         }
 
         ptr
+    }
+
+    /// Stores `next` as the successor of this node, without performing an atomic access, the caller
+    /// having unique access to the node.
+    fn set_next_unsync(&mut self, next: *mut Self) {
+        #[cfg(not(loom))]
+        {
+            *self.next.get_mut() = next;
+        }
+
+        // `loom` tracks the contents of its atomics, which is why access is only granted mutably
+        // through a closure
+        #[cfg(loom)]
+        self.next.with_mut(|ptr| *ptr = next);
+    }
+
+    /// Returns the successor of this node, without performing an atomic access, the caller having
+    /// unique access to the node.
+    fn next_unsync(&mut self) -> *mut Self {
+        #[cfg(not(loom))]
+        {
+            *self.next.get_mut()
+        }
+
+        #[cfg(loom)]
+        {
+            self.next.with_mut(|ptr| *ptr)
+        }
     }
 
     /// Iterates all slots in `node` starting from `start_idx` and checks, if each slot has been
@@ -367,12 +454,14 @@ impl ControlBlock {
     /// specific node have concluded.
     const HEAD_ADVANCED: u8 = 0b100;
 
-    /// Creates a new control block.
-    const fn new() -> Self {
-        Self {
-            push_count: AtomicU32::new(0),
-            pop_count: AtomicU32::new(0),
-            reclaim_flags: AtomicU8::new(0),
+    ctor! {
+        /// Creates a new control block.
+        fn new() -> Self {
+            Self {
+                push_count: AtomicU32::new(0),
+                pop_count: AtomicU32::new(0),
+                reclaim_flags: AtomicU8::new(0),
+            }
         }
     }
 

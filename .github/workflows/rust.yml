@@ -43,3 +43,14 @@ jobs:
           cargo miri setup
       - name: miri
         run: cargo miri test
+  loom:
+    name: model check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v2
+      - uses: actions-rs/toolchain@v1
+        with:
+          toolchain: nightly
+          override: true
+      - name: loom
+        run: RUSTFLAGS="--cfg loom" cargo test --release --lib

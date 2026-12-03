@@ -7,15 +7,14 @@ use core::{
     iter::{self, FromIterator},
     mem::{self, ManuallyDrop},
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, Ordering},
 };
 
 use crate::facade::{
     owned::OwnedQueue,
     refcount::{DropResult, RefCounts},
     slot::{ConsumeResult, WriteResult},
-    AtomicTagPtr, ControlBlock, Cursor, NoNextNode, Node, NotInserted, TagPtr, MAX_PRODUCERS,
-    NODE_SIZE,
+    AtomicPtr, AtomicTagPtr, ControlBlock, Cursor, NoNextNode, Node, NotInserted, Ordering, TagPtr,
+    MAX_PRODUCERS, NODE_SIZE,
 };
 
 /// Creates a new concurrent multi-producer, single-consumer (MPSC) queue and returns a (cloneable)
@@ -349,7 +348,12 @@ impl<T> RawQueue<T> {
             return (false, head);
         }
 
-        // check, if the tail index is ahead of the head index
+        // check, if the tail index is ahead of the head index: the tail cannot have advanced beyond
+        // this node, since it was just determined to be equal to the head node. a head index which
+        // reached the end of the node is deliberately not treated as empty, even though the paper's
+        // `empty` predicate does consider that case: this method gates an early return, whereas the
+        // paper's predicate only causes a retry, and it is precisely such an index that has to be
+        // advanced to the next node by a subsequent dequeue operation.
         let is_empty = tail.idx <= head.idx;
         (is_empty, head)
     }
@@ -499,7 +503,8 @@ impl<T> Drop for RawQueue<T> {
     }
 }
 
-#[cfg(test)]
+// a stress test with real threads requires real atomics (`not(loom)`), unlike the models
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::{cell::Cell, mem, vec::Vec};
 
