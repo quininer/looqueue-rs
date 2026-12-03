@@ -40,7 +40,9 @@ fn push_pop_small(c: &mut Criterion) {
                 let (_, rx) = mpsc::from_iter(0..1);
                 rx
             },
-            |rx| std::mem::drop(rx.pop_front()),
+            |rx| {
+                let _ = rx.pop_front();
+            },
             BatchSize::SmallInput,
         );
     });
@@ -89,5 +91,5 @@ fn send_medium_boxed(b: &mut Bencher) {
     });
 }*/
 
-criterion_group!(mpsc, /*create,*/ push_pop_small);
+criterion_group!(mpsc, create, push_pop_small);
 criterion_main!(mpsc);

@@ -40,7 +40,9 @@ fn push_pop_small(c: &mut Criterion) {
                 let (_, rx) = mpmc::from_iter(0..1);
                 rx
             },
-            |rx| std::mem::drop(rx.pop_front()),
+            |rx| {
+                let _ = rx.pop_front();
+            },
             BatchSize::SmallInput,
         );
     });

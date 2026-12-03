@@ -83,7 +83,7 @@ impl NodeProperties {
     }
 
     const fn max_consumers(&self) -> usize {
-        ((1 << self.tag_bits) - self.size + 1) / 2
+        ((1 << self.tag_bits) - self.size).div_ceil(2)
     }
 }
 
@@ -132,7 +132,10 @@ impl<T> Node<T> {
     /// The bitmask to extract the current count (lower bits) of concluded operations.
     const MASK: u32 = 0xFFFF;
 
-    const SLOT: Slot<T> = Slot::new(); // FIXME: use inline-const once stable
+    // FIXME: use inline-const once stable
+    // a `const` item is inlined at each use, so no two slots ever share the atomics this creates
+    #[allow(clippy::declare_interior_mutable_const)]
+    const SLOT: Slot<T> = Slot::new();
 
     /// Creates a new node of uninitialized slots.
     const fn new() -> Self {
@@ -273,7 +276,7 @@ impl<T> Node<T> {
         let curr_count = (prev_mask & Self::MASK) + 1;
 
         // use either provided final count or the final count extracted from the loaded mask
-        if curr_count == final_count.unwrap_or_else(|| prev_mask >> Self::SHIFT) {
+        if curr_count == final_count.unwrap_or(prev_mask >> Self::SHIFT) {
             // SAFETY: curr_count is never zero, it can only be equal to the final count once that
             // has been set, i.e. when all counted operations are finished
             unsafe {
@@ -308,7 +311,7 @@ impl<T> Node<T> {
         let curr_count = (prev_mask & Self::MASK) + 1;
 
         // use either provided final count or the final count extracted from the loaded mask
-        if curr_count == final_count.unwrap_or_else(|| prev_mask >> Self::SHIFT) {
+        if curr_count == final_count.unwrap_or(prev_mask >> Self::SHIFT) {
             unsafe {
                 Self::set_flag_and_try_reclaim::<{ ControlBlock::HEAD_ADVANCED }, true>(node)
             };
@@ -410,7 +413,7 @@ impl<T> From<(*mut Node<T>, usize)> for Cursor<T> {
 
 impl<T> Clone for Cursor<T> {
     fn clone(&self) -> Self {
-        Self { ptr: self.ptr, idx: self.idx }
+        *self
     }
 }
 
