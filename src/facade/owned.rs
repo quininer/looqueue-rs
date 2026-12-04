@@ -5,7 +5,7 @@ use core::{
 
 use crate::facade::{
     slot::{DropSlot, Slot},
-    Cursor, Node, Ordering, NODE_SIZE,
+    Cursor, Node, Ordering, ReuseNode, NODE_SIZE,
 };
 
 /// An owned, non-thread-safe FIFO queue that can be trivially transformed into or created from
@@ -18,6 +18,8 @@ use crate::facade::{
 pub struct OwnedQueue<T> {
     head: Cursor<T>,
     tail: Cursor<T>,
+    /// The memory of a node which was de-allocated, kept for the next node to be allocated.
+    reuse: ReuseNode<T>,
 }
 
 // SAFETY: Send/Sync are trivially sound, since there is no interior mutability
@@ -64,8 +66,9 @@ impl<T: fmt::Debug> OwnedQueue<T> {
 impl<T> OwnedQueue<T> {
     /// Creates a new empty queue.
     pub fn new() -> Self {
-        let ptr = Node::aligned_alloc();
-        Self { head: Cursor { ptr, idx: 0 }, tail: Cursor { ptr, idx: 0 } }
+        let reuse = ReuseNode::new();
+        let ptr = Node::aligned_alloc(&reuse);
+        Self { head: Cursor { ptr, idx: 0 }, tail: Cursor { ptr, idx: 0 }, reuse }
     }
 
     /// Returns `true` if the queue is empty.
@@ -88,7 +91,7 @@ impl<T> OwnedQueue<T> {
             unsafe { (*ptr).slots[idx].write_unsync(elem) };
             self.tail.idx += 1;
         } else {
-            let new = Node::aligned_alloc_with(elem);
+            let new = Node::aligned_alloc_with(elem, &self.reuse);
             // SAFETY: tail can be safely de-referenced & mutated, no concurrent
             // accesses are possible
             unsafe {
@@ -122,7 +125,7 @@ impl<T> OwnedQueue<T> {
                 let next = (*head).next.load(Ordering::Relaxed);
                 let res = (*next).slots[0].consume_unchecked_unsync();
                 self.head = Cursor { ptr: next, idx: 1 };
-                Node::dealloc(head);
+                Node::dealloc(head, &self.reuse);
 
                 res
             };
@@ -142,19 +145,26 @@ impl<T> OwnedQueue<T> {
     }
 
     /// Leaks the queue and it returns its (raw) head and tail (pointer, index) tuples.
-    pub(super) fn into_raw_parts(self) -> (Cursor<T>, Cursor<T>) {
-        let parts = (self.head, self.tail);
+    pub(super) fn into_raw_parts(self) -> (Cursor<T>, Cursor<T>, Option<*mut Node<T>>) {
+        let (head, tail) = (self.head, self.tail);
+        // forgetting the queue skips the cache`s Drop, so its block is handed over explicitly
+        let block = self.reuse.take();
         mem::forget(self);
-        parts
+        (head, tail, block)
     }
 
     /// Creates an `OwnedQueue` from two (raw) head and tail (pointer, index) tuples.
     ///
     /// # Safety
     ///
-    /// `head` and `tail` must form a linked list of valid/live nodes.
-    pub(super) unsafe fn from_raw_parts(head: Cursor<T>, tail: Cursor<T>) -> Self {
-        Self { head, tail }
+    /// `head` and `tail` must form a linked list of valid/live nodes. `block` is the block of node
+    /// memory which the queue these cursors come from was keeping for reuse, if any.
+    pub(super) unsafe fn from_raw_parts(
+        head: Cursor<T>,
+        tail: Cursor<T>,
+        block: Option<*mut Node<T>>,
+    ) -> Self {
+        Self { head, tail, reuse: ReuseNode::with(block) }
     }
 
     /// Returns an iterator over all nodes in the queue.
@@ -191,7 +201,7 @@ impl<T> Drop for OwnedQueue<T> {
             // itself is de-allocated
             unsafe {
                 self.head = Cursor { ptr: (*curr).next_unsync(), idx: 0 };
-                Node::dealloc(curr);
+                Node::dealloc(curr, &self.reuse);
             }
         }
     }
@@ -293,7 +303,7 @@ impl<T> Iterator for IntoIter<T> {
             // if the iterator advanced to another node, the previous one has to be de-allocated,
             // since `IntoIter` owns the queue and all its memory
             if let Some(node) = prev {
-                Node::dealloc(node);
+                Node::dealloc(node, &self.queue.reuse);
             }
 
             elem

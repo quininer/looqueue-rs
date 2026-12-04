@@ -13,8 +13,8 @@ use crate::facade::{
     owned::OwnedQueue,
     refcount::{DropResult, RefCounts},
     slot::{ConsumeResult, WriteResult},
-    AtomicPtr, AtomicTagPtr, ControlBlock, Cursor, NoNextNode, Node, NotInserted, Ordering, TagPtr,
-    MAX_PRODUCERS, NODE_SIZE,
+    AtomicPtr, AtomicTagPtr, ControlBlock, Cursor, NoNextNode, Node, NotInserted, Ordering,
+    ReuseNode, TagPtr, MAX_PRODUCERS, NODE_SIZE,
 };
 
 /// Creates a new concurrent multi-producer, single-consumer (MPSC) queue and returns a (cloneable)
@@ -33,7 +33,7 @@ pub fn queue<T>() -> (Producer<T>, Consumer<T>) {
 /// (cloneable) [`Producer`] handle and a unique [`Consumer`] handle to that queue.
 pub fn from_iter<T>(iter: impl Iterator<Item = T>) -> (Producer<T>, Consumer<T>) {
     // collect the iterator (single-threaded) into a owned queue
-    let (head, tail) = OwnedQueue::from_iter(iter).into_raw_parts();
+    let (head, tail, block) = OwnedQueue::from_iter(iter).into_raw_parts();
     // allocate the reference-counted queue handle
     let ptr = NonNull::from(Box::leak(Box::new(ArcQueue {
         counts: RefCounts::default(),
@@ -41,6 +41,7 @@ pub fn from_iter<T>(iter: impl Iterator<Item = T>) -> (Producer<T>, Consumer<T>)
             head: Cell::new(head),
             tail: AtomicTagPtr::new(TagPtr::compose(tail.ptr, tail.idx)),
             tail_cached: AtomicPtr::new(tail.ptr),
+            reuse: ReuseNode::with(block),
         },
     })));
 
@@ -289,8 +290,8 @@ impl<T> ArcQueue<T> {
             // allocate the memory without dropping anything!
             alloc::alloc::dealloc(queue.cast(), alloc::alloc::Layout::new::<Self>());
             // convert the extracted queue into an owned queue
-            let (head, tail) = raw.into_raw_parts();
-            OwnedQueue::from_raw_parts(head, tail)
+            let (head, tail, block) = raw.into_raw_parts();
+            OwnedQueue::from_raw_parts(head, tail, block)
         }
     }
 }
@@ -304,17 +305,21 @@ struct RawQueue<T> {
     tail: AtomicTagPtr<Node<T>>,
     /// A cached copy of the pointer to the tail node (may lag behind).
     tail_cached: AtomicPtr<Node<T>>,
+    /// The memory of a node which was de-allocated, kept for the next node to be allocated.
+    reuse: ReuseNode<T>,
 }
 
 impl<T> RawQueue<T> {
     /// Returns a new `RawQueue`.
     fn new() -> Self {
+        let reuse = ReuseNode::new();
         // allocate an empty, aligned initial node
-        let node = Node::aligned_alloc();
+        let node = Node::aligned_alloc(&reuse);
         Self {
             head: Cell::new(Cursor { ptr: node, idx: 0 }),
             tail: AtomicTagPtr::new(TagPtr::compose(node, 0)),
             tail_cached: AtomicPtr::new(node),
+            reuse,
         }
     }
 
@@ -379,7 +384,7 @@ impl<T> RawQueue<T> {
                     // the write was unsuccessful and the slot has to be abandoned
                     WriteResult::Abandon { resume_check } => {
                         if resume_check {
-                            Node::check_slots_and_try_reclaim::<true>(tail, idx + 1);
+                            Node::check_slots_and_try_reclaim::<true>(tail, idx + 1, &self.reuse);
                         }
 
                         continue;
@@ -443,7 +448,7 @@ impl<T> RawQueue<T> {
             // the check can never succeede to reclaim the node, because the pop operation
             // itself is not yet accounted for (i.e., the HEAD_ADVANCED bit is not yet set),
             // hence the method is called with `RECLAIM = false`
-            unsafe { Node::check_slots_and_try_reclaim::<false>(head, 0) };
+            unsafe { Node::check_slots_and_try_reclaim::<false>(head, 0, &self.reuse) };
         }
 
         // read tail again to ensure that `None` is never returned after a linearized push
@@ -457,7 +462,10 @@ impl<T> RawQueue<T> {
         unsafe {
             let next = (*head).next.load(Ordering::Acquire);
             self.head.set(Cursor { ptr: next, idx: 0 });
-            Node::set_flag_and_try_reclaim::<{ ControlBlock::HEAD_ADVANCED }, true>(head);
+            Node::set_flag_and_try_reclaim::<{ ControlBlock::HEAD_ADVANCED }, true>(
+                head,
+                &self.reuse,
+            );
         }
 
         Ok(())
@@ -475,15 +483,19 @@ impl<T> RawQueue<T> {
         elem: &ManuallyDrop<T>,
         tail: *mut Node<T>,
     ) -> Result<(), NotInserted> {
-        unsafe { crate::facade::try_advance_tail(&self.tail, &self.tail_cached, elem, tail) }
+        unsafe {
+            crate::facade::try_advance_tail(&self.tail, &self.tail_cached, elem, tail, &self.reuse)
+        }
     }
 
     /// Leaks the queue and returns it's head and tail (pointer, index) tuples in their raw
     /// representation.
-    fn into_raw_parts(self) -> (Cursor<T>, Cursor<T>) {
-        let cursors = self.cursors_unsync();
+    fn into_raw_parts(self) -> (Cursor<T>, Cursor<T>, Option<*mut Node<T>>) {
+        let (head, tail) = self.cursors_unsync();
+        // forgetting the queue skips the cache`s Drop, so its block is handed over explicitly
+        let block = self.reuse.take();
         mem::forget(self);
-        cursors
+        (head, tail, block)
     }
 
     fn cursors_unsync(&self) -> (Cursor<T>, Cursor<T>) {
@@ -499,7 +511,8 @@ impl<T> Drop for RawQueue<T> {
     fn drop(&mut self) {
         // converts the queue into an `OwnedQueue` and drops it
         let (head, tail) = self.cursors_unsync();
-        mem::drop(unsafe { OwnedQueue::from_raw_parts(head, tail) });
+        let block = self.reuse.take();
+        mem::drop(unsafe { OwnedQueue::from_raw_parts(head, tail, block) });
     }
 }
 

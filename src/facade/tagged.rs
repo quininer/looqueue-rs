@@ -305,7 +305,7 @@ impl<T> AtomicTagPtr<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::facade::Node;
+    use crate::facade::{Node, ReuseNode};
 
     /// Beyond the largest value representable in the index bits an index no longer denotes a slot of
     /// the node it accompanies, which is why the maxima of [`MAX_PRODUCERS`](crate::MAX_PRODUCERS)
@@ -313,7 +313,8 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn an_overflown_index_corrupts_the_node_pointer() {
-        let node = Node::<()>::aligned_alloc();
+        let reuse = ReuseNode::new();
+        let node = Node::<()>::aligned_alloc(&reuse);
 
         let atomic = AtomicTagPtr::new(TagPtr::compose(node, INDEX_MASK - 1));
 
@@ -328,7 +329,7 @@ mod tests {
         assert_ne!(overflowed.decompose_ptr(), node);
 
         // SAFETY: the node was allocated by `aligned_alloc` above and is not referenced anymore
-        unsafe { Node::dealloc(node) };
+        unsafe { Node::dealloc(node, &reuse) };
     }
 
     /// Where an index has a half of the atomic word for itself, overflowing it cannot corrupt the
@@ -336,7 +337,8 @@ mod tests {
     #[cfg(not(target_pointer_width = "64"))]
     #[test]
     fn an_overflown_index_wraps_around() {
-        let node = Node::<()>::aligned_alloc();
+        let reuse = ReuseNode::new();
+        let node = Node::<()>::aligned_alloc(&reuse);
 
         let atomic = AtomicTagPtr::new(TagPtr::compose(node, INDEX_MASK));
 
@@ -351,6 +353,6 @@ mod tests {
         assert_eq!(wrapped.decompose_ptr(), node);
 
         // SAFETY: the node was allocated by `aligned_alloc` above and is not referenced anymore
-        unsafe { Node::dealloc(node) };
+        unsafe { Node::dealloc(node, &reuse) };
     }
 }

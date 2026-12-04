@@ -299,8 +299,8 @@ impl<T> Node<T> {
 
     /// Allocates memory for storing a [`Node`] aligned to [`NODE_ALIGN`] and initializes it with
     /// [`new`](Node::new).
-    fn aligned_alloc() -> *mut Self {
-        let ptr = Self::aligned_alloc_uninit();
+    fn aligned_alloc(reuse: &ReuseNode<T>) -> *mut Self {
+        let ptr = Self::aligned_alloc_uninit(reuse);
         unsafe {
             ptr.write(Self::new());
             ptr
@@ -309,8 +309,8 @@ impl<T> Node<T> {
 
     /// Allocates memory for storing a [`Node`] aligned to [`NODE_ALIGN`] and initializes it with
     /// [`with_first`](Node::with_first).
-    fn aligned_alloc_with(elem: T) -> *mut Self {
-        let ptr = Self::aligned_alloc_uninit();
+    fn aligned_alloc_with(elem: T, reuse: &ReuseNode<T>) -> *mut Self {
+        let ptr = Self::aligned_alloc_uninit(reuse);
         unsafe {
             ptr.write(Self::with_first(elem));
             ptr
@@ -323,16 +323,24 @@ impl<T> Node<T> {
     /// # Safety
     ///
     /// See [`with_tentative_first`](Node::with_tentative_first).
-    unsafe fn aligned_alloc_with_tentative(elem: &ManuallyDrop<T>) -> *mut Self {
-        let ptr = Self::aligned_alloc_uninit();
+    unsafe fn aligned_alloc_with_tentative(
+        elem: &ManuallyDrop<T>,
+        reuse: &ReuseNode<T>,
+    ) -> *mut Self {
+        let ptr = Self::aligned_alloc_uninit(reuse);
         unsafe {
             ptr.write(Self::with_tentative_first(elem));
             ptr
         }
     }
 
-    /// Allocates memory for storing a [`Node`] aligned to [`NODE_ALIGN`], leaving it uninitialized.
-    fn aligned_alloc_uninit() -> *mut Self {
+    /// Returns memory for storing a [`Node`] aligned to [`NODE_ALIGN`], leaving it uninitialized:
+    /// either the block a queue kept for reuse, or newly allocated memory.
+    fn aligned_alloc_uninit(reuse: &ReuseNode<T>) -> *mut Self {
+        if let Some(node) = reuse.take() {
+            return node;
+        }
+
         let layout = Layout::new::<Self>().align_to(NODE_ALIGN).unwrap();
         let ptr: *mut Self = unsafe { alloc::alloc::alloc(layout) }.cast();
         if ptr.is_null() {
@@ -392,7 +400,11 @@ impl<T> Node<T> {
     /// - must never be called concurrently with other threads or repeatedly
     /// - `node` must be non-null and live
     // FIXME: RECLAIM should default to `true` (requires const generic default parameters)
-    unsafe fn check_slots_and_try_reclaim<const RECLAIM: bool>(node: *mut Self, start_idx: usize) {
+    unsafe fn check_slots_and_try_reclaim<const RECLAIM: bool>(
+        node: *mut Self,
+        start_idx: usize,
+        reuse: &ReuseNode<T>,
+    ) {
         // iterate all slots from `start_idx` on and check if they have been consumed
         // SAFETY: the shared reference to the node's slots is valid, since `node` is live
         let slots = unsafe { &(*node).slots };
@@ -404,7 +416,9 @@ impl<T> Node<T> {
 
         // SAFETY: after all slots have been checked exactly once and were determined to be consumed
         // it is sound to set the appropriate bit and potentially reclaim the node
-        unsafe { Self::set_flag_and_try_reclaim::<{ ControlBlock::DRAINED_SLOTS }, RECLAIM>(node) };
+        unsafe {
+            Self::set_flag_and_try_reclaim::<{ ControlBlock::DRAINED_SLOTS }, RECLAIM>(node, reuse)
+        };
     }
 
     /// Increases the current count (low 16 bit) of concluded (slow-path/advance tail) push
@@ -420,7 +434,11 @@ impl<T> Node<T> {
     /// 1. allocated by the same allocator used to de-allocate it (currently the global allocator)
     /// 2. live & non-null
     /// 3. correctly aligned to [`NODE_ALIGN`](crate::NODE_ALIGN)
-    unsafe fn count_push_and_try_reclaim(node: *mut Self, final_count: Option<u32>) {
+    unsafe fn count_push_and_try_reclaim(
+        node: *mut Self,
+        final_count: Option<u32>,
+        reuse: &ReuseNode<T>,
+    ) {
         let mask = match final_count {
             // set the final count AND increment the current count
             Some(final_count) => (final_count << Self::SHIFT) + 1,
@@ -437,7 +455,7 @@ impl<T> Node<T> {
             // SAFETY: curr_count is never zero, it can only be equal to the final count once that
             // has been set, i.e. when all counted operations are finished
             unsafe {
-                Self::set_flag_and_try_reclaim::<{ ControlBlock::TAIL_ADVANCED }, true>(node)
+                Self::set_flag_and_try_reclaim::<{ ControlBlock::TAIL_ADVANCED }, true>(node, reuse)
             };
         }
     }
@@ -455,7 +473,11 @@ impl<T> Node<T> {
     /// 1. allocated by the same allocator used to de-allocate it (currently the global allocator)
     /// 2. live & non-null
     /// 3. correctly aligned to [`NODE_ALIGN`]
-    unsafe fn count_pop_and_try_reclaim(node: *mut Self, final_count: Option<u32>) {
+    unsafe fn count_pop_and_try_reclaim(
+        node: *mut Self,
+        final_count: Option<u32>,
+        reuse: &ReuseNode<T>,
+    ) {
         let mask = match final_count {
             // set the final count AND increment the current count
             Some(final_count) => (final_count << Self::SHIFT) + 1,
@@ -470,7 +492,7 @@ impl<T> Node<T> {
         // use either provided final count or the final count extracted from the loaded mask
         if curr_count == final_count.unwrap_or(prev_mask >> Self::SHIFT) {
             unsafe {
-                Self::set_flag_and_try_reclaim::<{ ControlBlock::HEAD_ADVANCED }, true>(node)
+                Self::set_flag_and_try_reclaim::<{ ControlBlock::HEAD_ADVANCED }, true>(node, reuse)
             };
         }
     }
@@ -480,24 +502,106 @@ impl<T> Node<T> {
     /// When `RECLAIM` is `true` it then de-allocates the node, if it has become reclaimable after
     /// setting the flag.
     // FIXME: RECLAIM should default to `true` (requires stable const generic default parameters)
-    unsafe fn set_flag_and_try_reclaim<const BIT: u8, const RECLAIM: bool>(node: *mut Self) {
+    unsafe fn set_flag_and_try_reclaim<const BIT: u8, const RECLAIM: bool>(
+        node: *mut Self,
+        reuse: &ReuseNode<T>,
+    ) {
         let flags = (*node).control.reclaim_flags.fetch_add(BIT, Ordering::AcqRel);
         if RECLAIM && ControlBlock::is_reclaimable::<BIT>(flags) {
             // SAFETY: when all three bits are set there can be no further operations that may
             // access the node
-            unsafe { Self::dealloc(node) };
+            unsafe { Self::dealloc(node, reuse) };
         }
     }
 
-    /// De-allocates the memory of `node`.
+    /// Hands `node`'s memory to `reuse`, which keeps a single block for the next node, and only
+    /// de-allocates it if another block is being kept already.
     ///
     /// # Safety
     ///
-    /// The same safety requirements as for [`dealloc`](alloc::dealloc) apply.
-    /// In addition, `node` must point to a node that is aligned to [`NODE_ALIGN`].
-    unsafe fn dealloc(node: *mut Self) {
+    /// The same safety requirements as for [`dealloc`](alloc::dealloc) apply. In addition, `node`
+    /// must point to a node that is aligned to [`NODE_ALIGN`], and no thread may access it any
+    /// further - the very condition which makes it valid to hand the block to [`ReuseNode`].
+    unsafe fn dealloc(node: *mut Self, reuse: &ReuseNode<T>) {
+        if !reuse.offer(node) {
+            unsafe { Self::free(node) };
+        }
+    }
+
+    /// Returns `node`'s memory to the allocator.
+    ///
+    /// # Safety
+    ///
+    /// See [`dealloc`](Node::dealloc).
+    unsafe fn free(node: *mut Self) {
         let layout = Layout::new::<Self>().align_to(NODE_ALIGN).unwrap();
         alloc::alloc::dealloc(node.cast(), layout);
+    }
+}
+
+/// A single block of node memory which a queue keeps instead of returning to the allocator.
+///
+/// The block is handed out again as soon as it is released, which can not let an old (pointer,
+/// index) value meet a new node by coincidence: a value naming a node exists only in an operation
+/// which has not marked itself concluded yet (see [`Node::count_push_and_try_reclaim`]), and until
+/// every operation on a node has, that node is not reclaimable and its block is not here.
+///
+/// Keeping a block avoids the least direct path an allocator has to offer: node memory is aligned to
+/// [`NODE_ALIGN`] so that a node pointer leaves the index bits free, and a node is released by
+/// whichever thread observed the last operation on it, which is rarely the thread needing a node
+/// next.
+///
+/// The cache sits out of the cache line of the queue's own atomics: taking or offering a block is
+/// something an operation does on its way to allocating a node, where it has no business disturbing
+/// the pointers it is about to work on.
+#[repr(align(64))]
+pub(crate) struct ReuseNode<T>(AtomicPtr<Node<T>>);
+
+impl<T> ReuseNode<T> {
+    /// Returns a cache which holds no block.
+    pub(crate) fn new() -> Self {
+        Self(AtomicPtr::new(ptr::null_mut()))
+    }
+
+    /// Returns a cache holding `block`, which must be a block previously handed out by
+    /// [`ReuseNode::take`].
+    #[allow(private_interfaces)] // `Node` is an implementation detail of the crate
+    pub(crate) fn with(block: Option<*mut Node<T>>) -> Self {
+        Self(AtomicPtr::new(block.unwrap_or(ptr::null_mut())))
+    }
+
+    /// Takes the block this holds, if there is one, leaving the cache empty.
+    fn take(&self) -> Option<*mut Node<T>> {
+        // an empty cache must not cost an atomic read-modify-write on every allocation; the load is
+        // merely a hint, the swap below is what decides who gets the block
+        if self.0.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+
+        // `Acquire` pairs with the `Release` of `offer`, so that the accesses of the operations
+        // which last used the block happen before this operation initializes a node in it
+        let block = self.0.swap(ptr::null_mut(), Ordering::Acquire);
+        (!block.is_null()).then_some(block)
+    }
+
+    /// Offers `block` for reuse, which is accepted only while the cache is empty. Any block will do,
+    /// so the cache need not hold more than one; the one already held is the one to keep.
+    fn offer(&self, block: *mut Node<T>) -> bool {
+        self.0
+            .compare_exchange(ptr::null_mut(), block, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+impl<T> Drop for ReuseNode<T> {
+    fn drop(&mut self) {
+        let block = self.0.swap(ptr::null_mut(), Ordering::Acquire);
+        if !block.is_null() {
+            // SAFETY: a block reaches the cache only through `Node::dealloc`, which requires that
+            // no thread accesses the node any more, and dropping the cache is the last use of the
+            // block either way
+            unsafe { Node::free(block) };
+        }
     }
 }
 
@@ -640,12 +744,13 @@ unsafe fn try_advance_tail<T>(
     ptr_cached: &AtomicPtr<Node<T>>,
     elem: &ManuallyDrop<T>,
     tail: *mut Node<T>,
+    reuse: &ReuseNode<T>,
 ) -> Result<(), NotInserted> {
     // read an up-to-date snapshot of the tail pointer
     let current = ptr.load(Ordering::Relaxed);
     // check, if the tail as already been updated by another thread
     if tail != current.decompose_ptr() {
-        Node::count_push_and_try_reclaim(tail, None);
+        Node::count_push_and_try_reclaim(tail, None, reuse);
         return Err(NotInserted);
     }
 
@@ -653,7 +758,7 @@ unsafe fn try_advance_tail<T>(
     let next = (*tail).next.load(Ordering::Relaxed);
     if next.is_null() {
         // the next pointer is still `null`, attempt to append a newly allocated node
-        let node = Node::aligned_alloc_with_tentative(elem);
+        let node = Node::aligned_alloc_with_tentative(elem, reuse);
         // try to exchange (CAS) the tail node's next pointer
         let (res, new_tail) =
             match (*tail).next.compare_exchange(next, node, Ordering::Release, Ordering::Relaxed) {
@@ -670,11 +775,11 @@ unsafe fn try_advance_tail<T>(
         let _ = ptr_cached.compare_exchange(tail, new_tail, Ordering::Release, Ordering::Relaxed);
 
         // mark the operation as concluded, since it does not access the node any more
-        Node::count_push_and_try_reclaim(tail, final_count);
+        Node::count_push_and_try_reclaim(tail, final_count, reuse);
 
         // if the node was not appended, de-allocate it again
         if res.is_err() {
-            Node::dealloc(node);
+            Node::dealloc(node, reuse);
         }
 
         res
@@ -688,7 +793,7 @@ unsafe fn try_advance_tail<T>(
         let _ = ptr_cached.compare_exchange(tail, next, Ordering::Release, Ordering::Relaxed);
 
         // mark the operation as concluded, since it does not access the node any more
-        Node::count_push_and_try_reclaim(tail, final_count);
+        Node::count_push_and_try_reclaim(tail, final_count, reuse);
 
         Err(NotInserted)
     }
