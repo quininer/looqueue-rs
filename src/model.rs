@@ -1,8 +1,7 @@
 //! Model checking of the queue algorithm with [`loom`].
 //!
 //! The models below explore the interleavings of the protocol's atomic operations. They are only
-//! compiled when model checking, which also replaces the atomics with `loom`'s (see the `facade`
-//! module) and reduces both the node size (`NodeSize::Mini`) and the number of slots a consumer
+//! compiled when model checking, which also replaces the atomics with `loom`'s (see the crate root) and reduces both the node size (`NodeSize::Mini`) and the number of slots a consumer
 //! waits for before abandoning one (`CONSUME_WAIT_STEPS`), as each of those multiplies into the
 //! number of states the model checker has to visit:
 //!

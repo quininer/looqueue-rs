@@ -13,7 +13,7 @@ rust-version = "1.91"
 [dependencies]
 
 [dev-dependencies]
-criterion = "0.3.5"
+criterion = "0.8"
 
 # Compiling with `--cfg loom` replaces the atomics of the `facade` module with `loom`'s and enables
 # its model tests, which are run with `RUSTFLAGS="--cfg loom" cargo test --release --lib`.

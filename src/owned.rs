@@ -3,7 +3,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use crate::facade::{
+use crate::{
     slot::{DropSlot, Slot},
     Cursor, Node, Ordering, ReuseNode, NODE_SIZE,
 };
@@ -370,7 +370,7 @@ impl<T> Span<'_, T> {
 mod tests {
     use std::{cell::Cell, iter::FromIterator};
 
-    use crate::facade::NODE_SIZE;
+    use crate::NODE_SIZE;
 
     use super::OwnedQueue;
 

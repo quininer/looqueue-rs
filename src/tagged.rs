@@ -6,7 +6,7 @@
 //!
 //! * On a target whose atomics are as wide as a pointer, the atomic word *is* the pointer, and a
 //!   node pointer has bits to spare: nodes are aligned to `2^INDEX_BITS` (see
-//!   [`NODE_ALIGN`](crate::facade::NODE_ALIGN)), which leaves exactly that many low bits free for
+//!   [`NODE_ALIGN`](crate::NODE_ALIGN)), which leaves exactly that many low bits free for
 //!   the index. Only the address of a pointer is ever altered, so its provenance is retained
 //!   throughout, including while a value rests in an [`AtomicTagPtr`].
 //! * Where a pointer is too narrow to also carry an index, the two are stored side by side within a
@@ -305,7 +305,7 @@ impl<T> AtomicTagPtr<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::facade::{Node, ReuseNode};
+    use crate::{Node, ReuseNode};
 
     /// Beyond the largest value representable in the index bits an index no longer denotes a slot of
     /// the node it accompanies, which is why the maxima of [`MAX_PRODUCERS`](crate::MAX_PRODUCERS)

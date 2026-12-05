@@ -4,7 +4,7 @@ use core::{
     ptr,
 };
 
-use crate::facade::{AtomicU8, Ordering};
+use crate::{AtomicU8, Ordering};
 
 /// A slot containing an element.
 pub(crate) struct Slot<T> {

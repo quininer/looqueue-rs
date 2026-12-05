@@ -1,4 +1,4 @@
-use crate::facade::{AtomicU32, Ordering};
+use crate::{AtomicU32, Ordering};
 
 /// A result indicating how many handles to a queue remain after dropping a producer or consumer.
 ///
